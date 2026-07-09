@@ -1,0 +1,11 @@
+services:
+  - type: web
+    name: privachat-relay
+    runtime: node
+    plan: free
+    buildCommand: npm install
+    startCommand: node relay.js
+    healthCheckPath: /health
+    envVars:
+      - key: NODE_VERSION
+        value: 20
