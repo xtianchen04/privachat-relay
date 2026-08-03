@@ -1,17 +1,21 @@
 // PrivaChat relay: forwards end-to-end-encrypted envelopes between clients.
 // Privacy guarantees enforced here:
 //   - payloads are opaque ciphertext; the relay cannot read them
-//   - nothing is ever written to disk; offline queues live in RAM only
+//   - nothing is ever written to disk; offline queues and push tokens live in
+//     RAM only, wiped on restart
 //   - queued envelopes are deleted the moment they are delivered
 //   - undelivered envelopes expire after MAX_QUEUE_AGE_MS
+//   - wake-up pushes carry a generic title only — never message content
 const http = require('http');
 const { WebSocketServer } = require('ws');
 
 const PORT = process.env.PORT || 8787;
 const MAX_QUEUE_AGE_MS = 24 * 60 * 60 * 1000;
+const EXPO_PUSH_URL = 'https://exp.host/--/api/v2/push/send';
 
 const clients = new Map(); // userId -> ws
 const queues = new Map(); // userId -> [{envelope, queuedAt}]
+const pushTokens = new Map(); // userId -> Expo push token
 
 // Minimal HTTP surface so hosting platforms (Render, Railway, Fly) can
 // health-check the service; the WebSocket server shares the same port.
@@ -34,6 +38,29 @@ function deliver(userId, envelope) {
     return true;
   }
   return false;
+}
+
+// Wakes a recipient's device via Expo's push service when they're not
+// connected. Content-blind by design: the relay cannot decrypt the envelope,
+// so the notification carries no message text, only a generic prompt.
+async function notifyOffline(userId) {
+  const token = pushTokens.get(userId);
+  if (!token) return;
+  try {
+    await fetch(EXPO_PUSH_URL, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+      body: JSON.stringify({
+        to: token,
+        title: 'Umbra',
+        body: 'Nouveau message chiffré',
+        sound: 'default',
+        priority: 'high',
+      }),
+    });
+  } catch {
+    // Push delivery is best-effort; the message itself is already queued.
+  }
 }
 
 function flushQueue(userId) {
@@ -67,8 +94,16 @@ wss.on('connection', (ws) => {
     if (msg.type === 'register' && typeof msg.userId === 'string') {
       userId = msg.userId;
       clients.set(userId, ws);
+      if (typeof msg.pushToken === 'string' && msg.pushToken) {
+        pushTokens.set(userId, msg.pushToken);
+      }
       ws.send(JSON.stringify({ type: 'registered', userId }));
       flushQueue(userId);
+      return;
+    }
+
+    if (msg.type === 'push-token' && userId && typeof msg.token === 'string') {
+      pushTokens.set(userId, msg.token);
       return;
     }
 
@@ -77,6 +112,7 @@ wss.on('connection', (ws) => {
       if (!deliver(envelope.to, envelope)) {
         if (!queues.has(envelope.to)) queues.set(envelope.to, []);
         queues.get(envelope.to).push({ envelope, queuedAt: Date.now() });
+        notifyOffline(envelope.to);
       }
       ws.send(JSON.stringify({ type: 'ack', id: envelope.id }));
     }
