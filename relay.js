@@ -15,8 +15,27 @@ const PORT = process.env.PORT || 8787;
 const MAX_QUEUE_AGE_MS = 24 * 60 * 60 * 1000;
 const EXPO_PUSH_URL = 'https://exp.host/--/api/v2/push/send';
 
+// Abuse and memory bounds. The queue lives in RAM (free plan: 512 MB), so an
+// unbounded queue lets a few oversized sends to random ids crash the instance
+// and wipe every user's pending messages. All limits refuse EXPLICITLY (a
+// 'nack' with a reason) rather than dropping silently.
+const MAX_MESSAGE_BYTES = 8 * 1024 * 1024; // largest legit envelope: a ~1080px JPEG attachment is well under 1 MB
+const MAX_QUEUE_ITEMS_PER_USER = 200;
+const MAX_QUEUE_BYTES_PER_USER = 16 * 1024 * 1024;
+const MAX_QUEUE_BYTES_GLOBAL = 160 * 1024 * 1024;
+const RATE_WINDOW_MS = 10 * 1000;
+const RATE_MAX_MESSAGES = 200; // per connection per window; call signalling (ICE candidates) is bursty
+const MAX_CONNECTIONS_PER_IP = 50; // shared NAT / office networks are legitimate
+// Heartbeat: a phone killed or lost off-network never sends a TCP FIN, so
+// without this the relay keeps believing a dead socket is connected and sends
+// NO wake-up push — messages vanish into a socket that nobody reads, and calls
+// never ring.
+const HEARTBEAT_MS = 15 * 1000;
+const STALE_AFTER_MS = 20 * 1000; // a live idle socket answers within HEARTBEAT_MS
+
 const clients = new Map(); // userId -> ws
-const queues = new Map(); // userId -> [{envelope, queuedAt}]
+const queues = new Map(); // userId -> [{envelope, queuedAt, size}]
+const connectionsPerIp = new Map(); // ip -> open connection count
 const pushTokens = new Map(); // userId -> Expo push token
 const voipTokens = new Map(); // userId -> iOS PushKit token (native VoIP ring)
 
@@ -170,7 +189,40 @@ const server = http.createServer((req, res) => {
   res.end();
 });
 
-const wss = new WebSocketServer({ server });
+// maxPayload: ws defaults to 100 MiB per message, which one client can use to
+// exhaust memory. Oversized frames close the connection with code 1009.
+const wss = new WebSocketServer({ server, maxPayload: MAX_MESSAGE_BYTES });
+
+function clientIp(req) {
+  // Behind Render's proxy the real client is the first x-forwarded-for entry.
+  const fwd = req.headers['x-forwarded-for'];
+  if (typeof fwd === 'string' && fwd) return fwd.split(',')[0].trim();
+  return req.socket.remoteAddress || 'unknown';
+}
+
+function queueBytes(items) {
+  let total = 0;
+  for (const it of items) total += it.size;
+  return total;
+}
+
+function globalQueueBytes() {
+  let total = 0;
+  for (const items of queues.values()) total += queueBytes(items);
+  return total;
+}
+
+// Returns null when queued, or a short reason string when refused.
+function enqueue(userId, envelope) {
+  const size = Buffer.byteLength(JSON.stringify(envelope));
+  const items = queues.get(userId) || [];
+  if (items.length >= MAX_QUEUE_ITEMS_PER_USER) return 'recipient-queue-full';
+  if (queueBytes(items) + size > MAX_QUEUE_BYTES_PER_USER) return 'recipient-queue-full';
+  if (globalQueueBytes() + size > MAX_QUEUE_BYTES_GLOBAL) return 'relay-busy';
+  items.push({ envelope, queuedAt: Date.now(), size });
+  queues.set(userId, items);
+  return null;
+}
 
 function deliver(userId, envelope) {
   const ws = clients.get(userId);
@@ -204,9 +256,13 @@ async function notifyOffline(userId, hint) {
   }
 
   const token = pushTokens.get(userId);
-  if (!token) return;
+  if (!token) {
+    // Diagnostic only: no identifiers are logged, just whether a call could be woken.
+    if (isCall) console.log('call push: skipped, no push token registered for recipient');
+    return;
+  }
   try {
-    await fetch(EXPO_PUSH_URL, {
+    const res = await fetch(EXPO_PUSH_URL, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
       body: JSON.stringify({
@@ -215,11 +271,24 @@ async function notifyOffline(userId, hint) {
         body: isCall ? 'Appel entrant' : 'Nouveau message chiffré',
         sound: 'default',
         priority: 'high',
+        // An unanswered call is worthless after a minute; a message can wait
+        // as long as the relay would keep it queued.
+        ttl: isCall ? 45 : MAX_QUEUE_AGE_MS / 1000,
         // Interruption level lifts the call alert above normal notifications
         // on iOS so it's more likely to break through Focus modes.
         interruptionLevel: isCall ? 'time-sensitive' : 'active',
       }),
     });
+    // A dead token (app uninstalled, token rotated) would otherwise stay in
+    // RAM forever and every future wake-up for this user would silently fail.
+    const body = await res.json().catch(() => null);
+    const ticket = body && body.data && (Array.isArray(body.data) ? body.data[0] : body.data);
+    if (ticket && ticket.status === 'error') {
+      if (ticket.details && ticket.details.error === 'DeviceNotRegistered') pushTokens.delete(userId);
+      if (isCall) console.log('call push: Expo rejected ticket:', ticket.details && ticket.details.error);
+    } else if (isCall) {
+      console.log('call push: accepted by Expo');
+    }
   } catch {
     // Push delivery is best-effort; the message itself is already queued.
   }
@@ -242,10 +311,54 @@ setInterval(() => {
   }
 }, 60 * 1000);
 
-wss.on('connection', (ws) => {
+// Heartbeat sweep: ping every connection; one that has not answered since the
+// previous sweep is dead (phone killed, network lost) and is terminated so the
+// relay stops believing it is reachable.
+setInterval(() => {
+  for (const ws of wss.clients) {
+    if (!ws.isAlive) {
+      ws.terminate();
+      continue;
+    }
+    ws.isAlive = false;
+    try { ws.ping(); } catch { /* socket already closing */ }
+  }
+}, HEARTBEAT_MS);
+
+wss.on('connection', (ws, req) => {
+  const ip = clientIp(req);
+  const open = connectionsPerIp.get(ip) || 0;
+  if (open >= MAX_CONNECTIONS_PER_IP) {
+    ws.close(1013, 'too-many-connections');
+    return;
+  }
+  connectionsPerIp.set(ip, open + 1);
+
   let userId = null;
+  let windowStart = Date.now();
+  let windowCount = 0;
+  ws.isAlive = true;
+  ws.lastSeen = Date.now();
+
+  // Without an 'error' listener, ws re-throws (e.g. "Max payload size
+  // exceeded") as an uncaught exception that would crash the whole relay.
+  ws.on('error', () => ws.terminate());
+  ws.on('pong', () => {
+    ws.isAlive = true;
+    ws.lastSeen = Date.now();
+  });
 
   ws.on('message', (raw) => {
+    ws.isAlive = true;
+    ws.lastSeen = Date.now();
+    const now = Date.now();
+    if (now - windowStart > RATE_WINDOW_MS) {
+      windowStart = now;
+      windowCount = 0;
+    }
+    windowCount += 1;
+    const overRate = windowCount > RATE_MAX_MESSAGES;
+
     let msg;
     try {
       msg = JSON.parse(raw.toString());
@@ -279,9 +392,27 @@ wss.on('connection', (ws) => {
 
     if (msg.type === 'send' && msg.envelope && typeof msg.envelope.to === 'string') {
       const { envelope } = msg;
+      // Explicit refusal, never a silent drop: the client can tell the user
+      // (or retry) instead of believing the message left.
+      if (overRate) {
+        ws.send(JSON.stringify({ type: 'nack', id: envelope.id, reason: 'rate-limited' }));
+        return;
+      }
+      // A recipient whose socket has not answered a ping lately is almost
+      // certainly gone (killed app, lost network). Treat it as offline so the
+      // message is queued AND a wake-up push is sent — otherwise it is written
+      // into a dead socket and lost, and a call never rings.
+      const target = clients.get(envelope.to);
+      if (target && Date.now() - target.lastSeen > STALE_AFTER_MS) {
+        clients.delete(envelope.to);
+        target.terminate();
+      }
       if (!deliver(envelope.to, envelope)) {
-        if (!queues.has(envelope.to)) queues.set(envelope.to, []);
-        queues.get(envelope.to).push({ envelope, queuedAt: Date.now() });
+        const refused = enqueue(envelope.to, envelope);
+        if (refused) {
+          ws.send(JSON.stringify({ type: 'nack', id: envelope.id, reason: refused }));
+          return;
+        }
         notifyOffline(envelope.to, envelope.hint);
       }
       ws.send(JSON.stringify({ type: 'ack', id: envelope.id }));
@@ -290,6 +421,9 @@ wss.on('connection', (ws) => {
 
   ws.on('close', () => {
     if (userId && clients.get(userId) === ws) clients.delete(userId);
+    const n = (connectionsPerIp.get(ip) || 1) - 1;
+    if (n <= 0) connectionsPerIp.delete(ip);
+    else connectionsPerIp.set(ip, n);
   });
 });
 
