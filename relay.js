@@ -19,9 +19,13 @@ const EXPO_PUSH_URL = 'https://exp.host/--/api/v2/push/send';
 // unbounded queue lets a few oversized sends to random ids crash the instance
 // and wipe every user's pending messages. All limits refuse EXPLICITLY (a
 // 'nack' with a reason) rather than dropping silently.
-const MAX_MESSAGE_BYTES = 8 * 1024 * 1024; // largest legit envelope: a ~1080px JPEG attachment is well under 1 MB
+// The app lets a user send a document of up to 11 M base64 characters. That text is
+// encrypted and base64-encoded AGAIN inside the envelope, so the largest legitimate
+// envelope is ~14.7 MB (14.0 MiB). A smaller cap silently kills the connection of
+// anyone sending a document above ~4.7 MB (an earlier 8 MiB cap did exactly that).
+const MAX_MESSAGE_BYTES = 16 * 1024 * 1024;
 const MAX_QUEUE_ITEMS_PER_USER = 200;
-const MAX_QUEUE_BYTES_PER_USER = 16 * 1024 * 1024;
+const MAX_QUEUE_BYTES_PER_USER = 48 * 1024 * 1024; // room for a few large documents
 const MAX_QUEUE_BYTES_GLOBAL = 160 * 1024 * 1024;
 const RATE_WINDOW_MS = 10 * 1000;
 const RATE_MAX_MESSAGES = 200; // per connection per window; call signalling (ICE candidates) is bursty
@@ -271,6 +275,12 @@ async function notifyOffline(userId, hint) {
         body: isCall ? 'Appel entrant' : 'Nouveau message chiffré',
         sound: 'default',
         priority: 'high',
+        // Message wake-ups go to the high-importance 'messages' channel (banner + sound).
+        // Safe: a device only ever has a push token AFTER the app created that channel.
+        // Calls are left on the default channel, because the 'calls' channel is not
+        // guaranteed to exist on every installed version, and Expo shows nothing at all
+        // for a notification whose channel is missing.
+        ...(isCall ? {} : { channelId: 'messages' }),
         // An unanswered call is worthless after a minute; a message can wait
         // as long as the relay would keep it queued.
         ttl: isCall ? 45 : MAX_QUEUE_AGE_MS / 1000,
