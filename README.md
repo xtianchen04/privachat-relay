@@ -36,3 +36,5 @@ WebSocket sont supportés (Railway, Fly.io, un VPS). Le port est lu depuis
 - Charge utile = ciphertext opaque, illisible par le relais.
 - Files d'attente hors ligne en RAM uniquement, jamais sur disque.
 - Enveloppe supprimée dès livraison, ou expirée après 24 h.
+
+> Reprise du projet (où c'est publié, services, état, comment relancer) : voir [REPRISE.md](REPRISE.md).
